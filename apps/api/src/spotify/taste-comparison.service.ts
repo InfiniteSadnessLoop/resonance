@@ -38,6 +38,80 @@ function readRankedItems(value: Prisma.JsonValue) {
 export class TasteComparisonService {
   constructor(private readonly prisma: PrismaService) {}
 
+  async listInvites(userId: string) {
+    const invites = await this.prisma.tasteComparisonInvite.findMany({
+      where: { OR: [{ inviterId: userId }, { recipientId: userId }] },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      select: {
+        id: true,
+        inviterId: true,
+        inviter: { select: { username: true } },
+        recipient: { select: { username: true } },
+        timeRange: true,
+        createdAt: true,
+        expiresAt: true,
+        acceptedAt: true,
+        result: { select: { inviteId: true } },
+      },
+    });
+
+    const now = Date.now();
+    return invites.map((invite) => {
+      const sent = invite.inviterId === userId;
+      let status = 'pending';
+      if (invite.acceptedAt) {
+        status = 'accepted';
+      } else if (invite.expiresAt.getTime() <= now) {
+        status = 'expired';
+      }
+
+      return {
+        id: invite.id,
+        direction: sent ? 'sent' : 'received',
+        otherUsername: sent
+          ? invite.recipient.username
+          : invite.inviter.username,
+        timeRange: invite.timeRange,
+        status,
+        createdAt: invite.createdAt,
+        expiresAt: invite.expiresAt,
+        acceptedAt: invite.acceptedAt,
+        hasResult: invite.result !== null,
+      };
+    });
+  }
+
+  async getResult(userId: string, inviteId: string) {
+    const invite = await this.prisma.tasteComparisonInvite.findFirst({
+      where: {
+        id: inviteId,
+        acceptedAt: { not: null },
+        OR: [{ inviterId: userId }, { recipientId: userId }],
+      },
+      select: {
+        timeRange: true,
+        result: { select: { sharedArtists: true, sharedTracks: true } },
+      },
+    });
+
+    if (!invite?.result) {
+      throw new NotFoundException('Comparison result not found');
+    }
+
+    const { sharedArtists, sharedTracks } = invite.result;
+    if (!Array.isArray(sharedArtists) || !Array.isArray(sharedTracks)) {
+      throw new InternalServerErrorException('Invalid saved comparison');
+    }
+
+    return {
+      timeRange: invite.timeRange,
+      sharedArtists,
+      sharedTracks,
+      sharedArtistCount: sharedArtists.length,
+      sharedTrackCount: sharedTracks.length,
+    };
+  }
+
   async createInvite(
     inviterId: string,
     recipientUsername: string,
@@ -99,6 +173,7 @@ export class TasteComparisonService {
           connection: { userId: { in: [invite.inviterId, recipientId] } },
         },
         select: {
+          id: true,
           timeRange: true,
           artists: true,
           tracks: true,
@@ -119,7 +194,7 @@ export class TasteComparisonService {
         );
       }
 
-      return compareTasteProfiles(
+      const result = compareTasteProfiles(
         {
           timeRange: inviter.timeRange,
           artists: readRankedItems(inviter.artists),
@@ -131,6 +206,17 @@ export class TasteComparisonService {
           tracks: readRankedItems(recipient.tracks),
         },
       );
+      await tx.tasteComparisonResult.create({
+        data: {
+          inviteId,
+          inviterProfileId: inviter.id,
+          recipientProfileId: recipient.id,
+          sharedArtists: result.sharedArtists,
+          sharedTracks: result.sharedTracks,
+        },
+      });
+
+      return result;
     });
   }
 }

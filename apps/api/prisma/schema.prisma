@@ -68,23 +68,41 @@ model SpotifyTasteProfile {
   tracks       Json
   fetchedAt    DateTime         @default(now())
 
-  connection SpotifyConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  connection             SpotifyConnection       @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  comparisonsAsInviter   TasteComparisonResult[] @relation("TasteComparisonResultInviterProfile")
+  comparisonsAsRecipient TasteComparisonResult[] @relation("TasteComparisonResultRecipientProfile")
 
   @@unique([connectionId, timeRange])
 }
 
 model TasteComparisonInvite {
-  id          String           @id @default(uuid())
+  id          String                 @id @default(uuid())
   inviterId   String
   recipientId String
   timeRange   SpotifyTimeRange
-  createdAt   DateTime         @default(now())
+  createdAt   DateTime               @default(now())
   expiresAt   DateTime
   acceptedAt  DateTime?
+  result      TasteComparisonResult?
 
   inviter   User @relation("TasteComparisonInviter", fields: [inviterId], references: [id], onDelete: Cascade)
   recipient User @relation("TasteComparisonRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
 
   @@index([inviterId])
   @@index([recipientId, expiresAt])
+}
+
+model TasteComparisonResult {
+  inviteId           String @id
+  inviterProfileId   String
+  recipientProfileId String
+  sharedArtists      Json
+  sharedTracks       Json
+
+  invite           TasteComparisonInvite @relation(fields: [inviteId], references: [id], onDelete: Cascade)
+  inviterProfile   SpotifyTasteProfile   @relation("TasteComparisonResultInviterProfile", fields: [inviterProfileId], references: [id], onDelete: Cascade)
+  recipientProfile SpotifyTasteProfile   @relation("TasteComparisonResultRecipientProfile", fields: [recipientProfileId], references: [id], onDelete: Cascade)
+
+  @@index([inviterProfileId])
+  @@index([recipientProfileId])
 }
