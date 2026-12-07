@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Get,
   Header,
   HttpCode,
   Param,
@@ -29,6 +30,18 @@ type AuthRequest = Request & { user: { id: string } };
 @UseGuards(JwtAuthGuard)
 export class TasteComparisonController {
   constructor(private readonly comparison: TasteComparisonService) {}
+
+  @Get()
+  @Header('Cache-Control', 'no-store')
+  list(@Req() req: AuthRequest) {
+    return this.comparison.listInvites(req.user.id);
+  }
+
+  @Get(':id/result')
+  @Header('Cache-Control', 'no-store')
+  getResult(@Req() req: AuthRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.comparison.getResult(req.user.id, id);
+  }
 
   @Post()
   @Throttle({ default: { limit: 5, ttl: 60_000 } })

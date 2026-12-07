@@ -24,20 +24,24 @@ describe('API (HTTP)', () => {
     disconnect: jest.fn(),
   };
 
-const invitesPath = '/spotify/comparison/invites';
-const inviteId = '11111111-1111-4111-8111-111111111111';
-const acceptPath = `${invitesPath}/${inviteId}/accept`;
+  const invitesPath = '/spotify/comparison/invites';
+  const inviteId = '11111111-1111-4111-8111-111111111111';
+  const acceptPath = `${invitesPath}/${inviteId}/accept`;
 
-const prisma = {
-  user: { findUnique: jest.fn() },
-  tasteComparisonInvite: {
-    create: jest.fn(),
-    findFirst: jest.fn(),
-    updateMany: jest.fn(),
-  },
-  spotifyTasteProfile: { findMany: jest.fn() },
-  $transaction: jest.fn(),
-};
+  const resultPath = `${invitesPath}/${inviteId}/result`;
+
+  const prisma = {
+    user: { findUnique: jest.fn() },
+    tasteComparisonInvite: {
+      create: jest.fn(),
+      findMany: jest.fn(),
+      findFirst: jest.fn(),
+      updateMany: jest.fn(),
+    },
+    tasteComparisonResult: { create: jest.fn() },
+    spotifyTasteProfile: { findMany: jest.fn() },
+    $transaction: jest.fn(),
+  };
 
   beforeEach(async () => {
     jest.resetAllMocks();
@@ -81,7 +85,6 @@ const prisma = {
     );
     await app.init();
     token = await module.get(JwtService).signAsync({ sub: 'listener-1' });
-
   });
 
   afterEach(async () => {
@@ -271,102 +274,274 @@ const prisma = {
       else process.env.NODE_ENV = original;
     }
   });
-  it('requires a JWT to create or accept a comparison invite', async () => {
-  await request(app.getHttpServer())
-    .post(invitesPath)
-    .send({ recipientUsername: 'listener_2', timeRange: 'medium_term' })
-    .expect(401);
-
-  await request(app.getHttpServer()).post(acceptPath).expect(401);
-
-  expect(prisma.tasteComparisonInvite.create).not.toHaveBeenCalled();
-  expect(prisma.$transaction).not.toHaveBeenCalled();
-});
-
-it('creates an invite and returns overlap when the recipient accepts', async () => {
-  const expiresAt = new Date('2099-01-01T00:00:00.000Z');
-  const sharedArtist = { spotifyId: 'artist-1', name: 'Artist One', rank: 1 };
-
-  prisma.user.findUnique.mockResolvedValue({ id: 'listener-2' });
-  prisma.tasteComparisonInvite.create.mockResolvedValue({
-    id: inviteId,
-    timeRange: 'medium_term',
-    expiresAt,
+  it('requires a JWT to reopen a saved comparison', async () => {
+    await request(app.getHttpServer()).get(resultPath).expect(401);
+    expect(prisma.tasteComparisonInvite.findFirst).not.toHaveBeenCalled();
   });
-  prisma.tasteComparisonInvite.findFirst.mockResolvedValue({
-    inviterId: 'listener-1',
-    timeRange: 'medium_term',
-  });
-  prisma.tasteComparisonInvite.updateMany.mockResolvedValue({ count: 1 });
-  prisma.spotifyTasteProfile.findMany.mockResolvedValue([
-    {
-      timeRange: 'medium_term',
-      connection: { userId: 'listener-1' },
-      artists: [sharedArtist],
-      tracks: [],
-    },
-    {
-      timeRange: 'medium_term',
-      connection: { userId: 'listener-2' },
-      artists: [{ ...sharedArtist, rank: 3 }],
-      tracks: [],
-    },
-  ]);
 
-  const invite = await request(app.getHttpServer())
-    .post(invitesPath)
-    .auth(token, { type: 'bearer' })
-    .send({ recipientUsername: 'listener_2', timeRange: 'medium_term' })
-    .expect(201);
+  it.each(['listener-1', 'listener-2'])(
+    'reopens the saved comparison for participant %s',
+    async (userId) => {
+      const sharedArtists = [{ spotifyId: 'artist-1', name: 'Artist One' }];
+      const sharedTracks = [{ spotifyId: 'track-1', name: 'Track One' }];
+      prisma.tasteComparisonInvite.findFirst.mockResolvedValue({
+        timeRange: 'long_term',
+        result: { sharedArtists, sharedTracks },
+      });
+      const participantToken = await app
+        .get(JwtService)
+        .signAsync({ sub: userId });
+      await request(app.getHttpServer())
+        .get(resultPath)
+        .auth(participantToken, { type: 'bearer' })
+        .expect(200)
+        .expect('Cache-Control', 'no-store')
+        .expect({
+          timeRange: 'long_term',
+          sharedArtists,
+          sharedTracks,
+          sharedArtistCount: 1,
+          sharedTrackCount: 1,
+        });
 
-  expect(invite.body.id).toBe(inviteId);
-  expect(prisma.tasteComparisonInvite.create).toHaveBeenCalledWith(
-    expect.objectContaining({
-      data: expect.objectContaining({
-        inviterId: 'listener-1',
-        recipientId: 'listener-2',
-        timeRange: 'medium_term',
-      }),
-    }),
+      expect(prisma.tasteComparisonInvite.findFirst).toHaveBeenCalledWith({
+        where: {
+          id: inviteId,
+          acceptedAt: { not: null },
+          OR: [{ inviterId: userId }, { recipientId: userId }],
+        },
+        select: {
+          timeRange: true,
+          result: { select: { sharedArtists: true, sharedTracks: true } },
+        },
+      });
+      expect(prisma.spotifyTasteProfile.findMany).not.toHaveBeenCalled();
+    },
   );
 
-  const recipientToken = await app.get(JwtService).signAsync({ sub: 'listener-2' });
+  it.each([
+    ['the caller has no matching accepted invite', null],
+    [
+      'the accepted invite has no saved result',
+      { timeRange: 'medium_term', result: null },
+    ],
+  ] as const)('returns 404 when %s', async (_description, row) => {
+    prisma.tasteComparisonInvite.findFirst.mockResolvedValue(row);
+    await request(app.getHttpServer())
+      .get(resultPath)
+      .auth(token, { type: 'bearer' })
+      .expect(404)
+      .expect(({ body }) => {
+        expect(body.message).toBe('Comparison result not found');
+      });
+  });
 
-  await request(app.getHttpServer())
-    .post(`${invitesPath}/${invite.body.id}/accept`)
-    .auth(recipientToken, { type: 'bearer' })
-    .expect(200)
-    .expect({
+  it('requires a JWT to list comparison invites', async () => {
+    await request(app.getHttpServer()).get(invitesPath).expect(401);
+    expect(prisma.tasteComparisonInvite.findMany).not.toHaveBeenCalled();
+  });
+
+  it('lists sent and received invites with their status for the signed-in user', async () => {
+    const createdAt = new Date('2020-01-01T00:00:00Z');
+    const expired = new Date('2020-01-02T00:00:00Z');
+    const future = new Date('2099-01-01T00:00:00Z');
+    const sent = {
+      id: 'invite-a',
+      inviterId: 'listener-1',
+      inviter: { username: 'alice' },
+      recipient: { username: 'bob' },
       timeRange: 'medium_term',
-      sharedArtists: [{ spotifyId: 'artist-1', name: 'Artist One' }],
-      sharedTracks: [],
-      sharedArtistCount: 1,
-      sharedTrackCount: 0,
+      createdAt,
+      expiresAt: future,
+      acceptedAt: null,
+      result: null,
+    };
+    const received = {
+      ...sent,
+      inviterId: 'listener-2',
+      inviter: { username: 'bob' },
+      recipient: { username: 'alice' },
+      expiresAt: expired,
+    };
+    prisma.tasteComparisonInvite.findMany.mockResolvedValue([
+      sent,
+      { ...received, id: 'invite-b' },
+      {
+        ...received,
+        id: 'invite-c',
+        acceptedAt: createdAt,
+        result: { inviteId: 'invite-c' },
+      },
+      { ...sent, id: 'invite-d', expiresAt: expired, acceptedAt: createdAt },
+    ]);
+
+    const response = await request(app.getHttpServer())
+      .get(invitesPath)
+      .auth(token, { type: 'bearer' })
+      .expect(200)
+      .expect('Cache-Control', 'no-store');
+
+    expect(prisma.tasteComparisonInvite.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          OR: [{ inviterId: 'listener-1' }, { recipientId: 'listener-1' }],
+        },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      }),
+    );
+    const base = {
+      id: 'invite-a',
+      direction: 'sent',
+      otherUsername: 'bob',
+      timeRange: 'medium_term',
+      status: 'pending',
+      createdAt: createdAt.toISOString(),
+      expiresAt: future.toISOString(),
+      acceptedAt: null,
+      hasResult: false,
+    };
+    expect(response.body).toEqual([
+      base,
+      {
+        ...base,
+        id: 'invite-b',
+        direction: 'received',
+        status: 'expired',
+        expiresAt: expired.toISOString(),
+      },
+      {
+        ...base,
+        id: 'invite-c',
+        direction: 'received',
+        status: 'accepted',
+        expiresAt: expired.toISOString(),
+        acceptedAt: createdAt.toISOString(),
+        hasResult: true,
+      },
+      {
+        ...base,
+        id: 'invite-d',
+        status: 'accepted',
+        expiresAt: expired.toISOString(),
+        acceptedAt: createdAt.toISOString(),
+      },
+    ]);
+  });
+
+  it('requires a JWT to create or accept a comparison invite', async () => {
+    await request(app.getHttpServer())
+      .post(invitesPath)
+      .send({ recipientUsername: 'listener_2', timeRange: 'medium_term' })
+      .expect(401);
+
+    await request(app.getHttpServer()).post(acceptPath).expect(401);
+
+    expect(prisma.tasteComparisonInvite.create).not.toHaveBeenCalled();
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('creates an invite and returns overlap when the recipient accepts', async () => {
+    const expiresAt = new Date('2099-01-01T00:00:00.000Z');
+    const sharedArtist = { spotifyId: 'artist-1', name: 'Artist One', rank: 1 };
+    const sharedTrack = { spotifyId: 'track-1', name: 'Track One', rank: 1 };
+
+    prisma.user.findUnique.mockResolvedValue({ id: 'listener-2' });
+    prisma.tasteComparisonInvite.create.mockResolvedValue({
+      id: inviteId,
+      timeRange: 'medium_term',
+      expiresAt,
+    });
+    prisma.tasteComparisonInvite.findFirst.mockResolvedValue({
+      inviterId: 'listener-1',
+      timeRange: 'medium_term',
+    });
+    prisma.tasteComparisonInvite.updateMany.mockResolvedValue({ count: 1 });
+    prisma.spotifyTasteProfile.findMany.mockResolvedValue([
+      {
+        timeRange: 'medium_term',
+        id: 'profile-1',
+        connection: { userId: 'listener-1' },
+        artists: [sharedArtist],
+        tracks: [sharedTrack],
+      },
+      {
+        timeRange: 'medium_term',
+        id: 'profile-2',
+        connection: { userId: 'listener-2' },
+        artists: [{ ...sharedArtist, rank: 3 }],
+        tracks: [sharedTrack],
+      },
+    ]);
+
+    const invite = await request(app.getHttpServer())
+      .post(invitesPath)
+      .auth(token, { type: 'bearer' })
+      .send({ recipientUsername: 'listener_2', timeRange: 'medium_term' })
+      .expect(201);
+
+    expect(invite.body.id).toBe(inviteId);
+    expect(prisma.tasteComparisonInvite.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          inviterId: 'listener-1',
+          recipientId: 'listener-2',
+          timeRange: 'medium_term',
+        }),
+      }),
+    );
+
+    const recipientToken = await app
+      .get(JwtService)
+      .signAsync({ sub: 'listener-2' });
+
+    await request(app.getHttpServer())
+      .post(`${invitesPath}/${invite.body.id}/accept`)
+      .auth(recipientToken, { type: 'bearer' })
+      .expect(200)
+      .expect({
+        timeRange: 'medium_term',
+        sharedArtists: [{ spotifyId: 'artist-1', name: 'Artist One' }],
+        sharedTracks: [{ spotifyId: 'track-1', name: 'Track One' }],
+        sharedArtistCount: 1,
+        sharedTrackCount: 1,
+      });
+
+    expect(prisma.tasteComparisonResult.create).toHaveBeenCalledTimes(1);
+    expect(prisma.tasteComparisonResult.create).toHaveBeenCalledWith({
+      data: {
+        inviteId,
+        inviterProfileId: 'profile-1',
+        recipientProfileId: 'profile-2',
+        sharedArtists: [{ spotifyId: 'artist-1', name: 'Artist One' }],
+        sharedTracks: [{ spotifyId: 'track-1', name: 'Track One' }],
+      },
     });
 
-  expect(prisma.tasteComparisonInvite.findFirst).toHaveBeenCalledWith(
-    expect.objectContaining({
-      where: { id: inviteId, recipientId: 'listener-2' },
-    }),
-  );
-});
+    expect(prisma.tasteComparisonInvite.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: inviteId, recipientId: 'listener-2' },
+      }),
+    );
+  });
 
-it('returns 404 to a user outside the invite without reading profiles', async () => {
-  prisma.tasteComparisonInvite.findFirst.mockResolvedValue(null);
+  it('returns 404 to a user outside the invite without reading profiles', async () => {
+    prisma.tasteComparisonInvite.findFirst.mockResolvedValue(null);
 
-  const outsiderToken = await app.get(JwtService).signAsync({ sub: 'listener-3' });
+    const outsiderToken = await app
+      .get(JwtService)
+      .signAsync({ sub: 'listener-3' });
 
-  await request(app.getHttpServer())
-    .post(acceptPath)
-    .auth(outsiderToken, { type: 'bearer' })
-    .expect(404);
+    await request(app.getHttpServer())
+      .post(acceptPath)
+      .auth(outsiderToken, { type: 'bearer' })
+      .expect(404);
 
-  expect(prisma.tasteComparisonInvite.findFirst).toHaveBeenCalledWith(
-    expect.objectContaining({
-      where: { id: inviteId, recipientId: 'listener-3' },
-    }),
-  );
-  expect(prisma.tasteComparisonInvite.updateMany).not.toHaveBeenCalled();
-  expect(prisma.spotifyTasteProfile.findMany).not.toHaveBeenCalled();
-});
+    expect(prisma.tasteComparisonInvite.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: inviteId, recipientId: 'listener-3' },
+      }),
+    );
+    expect(prisma.tasteComparisonInvite.updateMany).not.toHaveBeenCalled();
+    expect(prisma.spotifyTasteProfile.findMany).not.toHaveBeenCalled();
+  });
 });
